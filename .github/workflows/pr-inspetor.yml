@@ -1,0 +1,91 @@
+name: PR Inspector
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+jobs:
+  inspect:
+    name: Inspeção do Pull Request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const { issues, pulls } = github.rest;
+            const target = { ...context.repo, issue_number: pr.number };
+            const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            const files = await github.paginate(pulls.listFiles, { ...context.repo, pull_number: pr.number, per_page: 100 });
+
+            const section = title => {
+              const block = body.split(/^#{1,6}[ \t]+/m).slice(1)
+                .find(text => text.split(/\r?\n/)[0].includes(title));
+              return block?.split(/\r?\n/).slice(1).join('\n').trim() || '';
+            };
+            const changed = section('O que foi alterado?');
+            const reason = section('Por que foi alterado?');
+            const selected = section('A implantação exige alguma ação adicional?').match(/^\s*-\s*\[x\].*$/gim) || [];
+            const noAction = selected.some(item => /Nenhuma ação adicional/i.test(item));
+            const instructions = section('Instruções de implantação');
+
+            const categories = [
+              ['DATABASE', 'D97706', /\.sql$|(^|\/)Migrations\//i],
+              ['CONFIGURATION', '2563EB', /(^|\/)(appsettings.*\.json|\.env.*|nuget\.config)$/i],
+              ['DEPENDENCIES', '7C3AED', /(^|\/)(package(-lock)?\.json|packages\.lock\.json|Directory\.Packages\.props)$|\.csproj$/i],
+              ['IIS', 'DC2626', /(^|\/)web\.config$/i]
+            ].map(([name, color, pattern]) => ({ name, color, files: files.filter(file => pattern.test(file.filename)) }));
+            const detected = categories.filter(category => category.files.length);
+
+            const errors = [];
+            if (!changed) errors.push('Informe o que foi alterado.');
+            if (!reason) errors.push('Informe o motivo da alteração.');
+            if (!/^\s*-\s*\[x\]/im.test(section('Qual o tipo de alteração?'))) errors.push('Selecione o tipo de alteração.');
+            if (!selected.length) errors.push('Informe os requisitos de implantação.');
+            if (noAction && selected.length > 1) errors.push('Existem opções de implantação contraditórias.');
+            if (selected.length && !noAction && !instructions) errors.push('Preencha as instruções de implantação.');
+            if (noAction && detected.length && !instructions) errors.push('Justifique por que os arquivos destacados dispensam ações adicionais.');
+            if (files.length < pr.changed_files) errors.push('Não foi possível analisar todos os arquivos.');
+
+            for (const { name, color, files: matches } of categories) {
+              if (matches.length) {
+                try {
+                  await issues.createLabel({ ...context.repo, name, color });
+                } catch (error) {
+                  if (error.status !== 422) throw error;
+                }
+                await issues.addLabels({ ...target, labels: [name] });
+              } else if (files.length === pr.changed_files && pr.labels.some(label => label.name === name)) {
+                await issues.removeLabel({ ...target, name });
+              }
+            }
+
+            const marker = '<!-- induscabos-pr-inspector -->';
+            const escape = text => text.replace(/[&<>@`]/g, c => `&#${c.charCodeAt(0)};`).replace(/[\r\n]+/g, ' ');
+            const brief = text => escape(text.slice(0, 300)) + (text.length > 300 ? '…' : '');
+            const highlights = detected.map(({ name, files }) => {
+              const paths = files.slice(0, 3).map(file => `<code>${brief(file.filename)}</code>`).join(', ');
+              return `- **${name} (${files.length}):** ${paths}${files.length > 3 ? ` e mais ${files.length - 3}.` : ''}`;
+            }).join('\n');
+            const report = [
+              marker, '## 🔍 PR Inspector | Induscabos',
+              `**Alteração:** ${brief(changed || 'Não informada.')}`,
+              `**Motivo:** ${brief(reason || 'Não informado.')}`,
+              `**Arquivos alterados:** ${pr.changed_files}`,
+              highlights || 'Nenhum arquivo das categorias monitoradas foi identificado.',
+              errors.length ? '### ❌ Pendências\n' + errors.map(error => `- ${error}`).join('\n') : '✅ Template validado.'
+            ].join('\n\n');
+
+            const comments = await github.paginate(issues.listComments, { ...target, per_page: 100 });
+            const previous = comments.find(comment => comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker));
+            if (previous) {
+              await issues.updateComment({ ...context.repo, comment_id: previous.id, body: report });
+            } else {
+              await issues.createComment({ ...target, body: report });
+            }
+            await core.summary.addRaw(report).write();
+            if (errors.length) core.setFailed(errors.join(' | '));
